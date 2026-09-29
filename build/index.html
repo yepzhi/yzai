@@ -5132,21 +5132,73 @@ if (synthesis) {
   }
 }
 
-// Desbloqueo universal de audio por gesto de usuario
+// Desbloqueo universal de audio por gesto de usuario (iOS Safari + Chrome + Android)
 let isAudioUnlocked = false;
+const SILENT_WAV_BASE64 = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+
+let _sharedPiperAudio = null;
+function getSharedPiperAudio() {
+  if (!_sharedPiperAudio) {
+    _sharedPiperAudio = new Audio();
+    _sharedPiperAudio.setAttribute('playsinline', '');
+    _sharedPiperAudio.setAttribute('webkit-playsinline', '');
+    _sharedPiperAudio.preload = 'auto';
+  }
+  return _sharedPiperAudio;
+}
+
 function unlockAudioAndVoices() {
-  if (!synthesis) return;
-  loadVoices();
-  try {
-    if (synthesis.paused) synthesis.resume();
-  } catch(e) {}
+  // 1. Desbloquear Web Speech API
+  if (synthesis) {
+    loadVoices();
+    try {
+      if (synthesis.paused) synthesis.resume();
+    } catch(e) {}
+  }
+
+  // 2. Desbloquear Web Audio API Context
+  const actx = getGlobalAudioCtx();
+  if (actx && actx.state === 'suspended') {
+    actx.resume().catch(() => {});
+  }
+
+  // 3. Desbloquear HTML5 Audio para iOS Safari (reproduce silencio de 1 muestra en gesto de usuario)
   if (!isAudioUnlocked) {
     isAudioUnlocked = true;
     try {
-      const u = new SpeechSynthesisUtterance(' ');
-      u.volume = 0.01;
-      synthesis.speak(u);
+      const a = getSharedPiperAudio();
+      a.src = SILENT_WAV_BASE64;
+      a.volume = 0.01;
+      const p = a.play();
+      if (p && p.then) {
+        p.then(() => {
+          a.pause();
+        }).catch(() => {});
+      }
     } catch(e) {}
+
+    // Desbloquear también vsResultAudio si existe
+    try {
+      const resAudio = document.getElementById('vsResultAudio');
+      if (resAudio) {
+        resAudio.setAttribute('playsinline', '');
+        resAudio.setAttribute('webkit-playsinline', '');
+        resAudio.src = SILENT_WAV_BASE64;
+        resAudio.volume = 0.01;
+        const p2 = resAudio.play();
+        if (p2 && p2.then) {
+          p2.then(() => resAudio.pause()).catch(() => {});
+        }
+      }
+    } catch(e) {}
+
+    if (synthesis) {
+      try {
+        const u = new SpeechSynthesisUtterance(' ');
+        u.volume = 0.01;
+        synthesis.speak(u);
+      } catch(e) {}
+    }
   }
 }
 window.addEventListener('click', unlockAudioAndVoices, { once: false, passive: true });
@@ -5436,7 +5488,11 @@ const VoiceQueue = {
         return;
       }
       activateMediaAudioSession();
-      const audio = new Audio(audioUrl);
+      // On iOS Safari, using the pre-unlocked audio instance guarantees instant playback without permission blocks
+      const audio = getSharedPiperAudio();
+      audio.src = audioUrl;
+      audio.volume = 1.0;
+      audio.currentTime = 0;
       this.currentAudio = audio;
       updateVoiceLiveUI('speaking', isEn ? 'YZAI speaking (Piper HQ)...' : 'YZAI hablando (Piper HQ)...', `"${chunk}"`);
       audio.onended = () => {
@@ -6738,7 +6794,11 @@ async function loadVoiceProfiles() {
 }
 
 function playVsSample(id) {
-  const audio = new Audio(`/api/voice/file/${id}.wav`);
+  activateMediaAudioSession();
+  const audio = getSharedPiperAudio();
+  audio.src = `/api/voice/file/${id}.wav`;
+  audio.volume = 1.0;
+  audio.currentTime = 0;
   audio.play().catch(e => console.warn('Playback error:', e));
 }
 
@@ -6784,6 +6844,20 @@ async function submitSynthesize() {
   btn.disabled = true;
   if (btnTxt) btnTxt.textContent = 'Generando audio neuronal en Mini PC...';
 
+  // Desbloqueo síncrono previo en gesto de usuario para iOS Safari
+  activateMediaAudioSession();
+  const resultAudio = document.getElementById('vsResultAudio');
+  if (resultAudio) {
+    resultAudio.setAttribute('playsinline', '');
+    resultAudio.setAttribute('webkit-playsinline', '');
+    resultAudio.preload = 'auto';
+    try {
+      resultAudio.src = SILENT_WAV_BASE64;
+      const p = resultAudio.play();
+      if (p && p.then) p.then(() => resultAudio.pause()).catch(() => {});
+    } catch(e) {}
+  }
+
   try {
     const res = await fetch('/v1/audio/speech', {
       method: 'POST',
@@ -6811,7 +6885,6 @@ async function submitSynthesize() {
     const audioUrl = URL.createObjectURL(blob);
 
     const playerBox = document.getElementById('vsPlayerBox');
-    const resultAudio = document.getElementById('vsResultAudio');
     const playResultBtn = document.getElementById('vsPlayResultBtn');
     const downloadBtn = document.getElementById('vsDownloadBtn');
     const metaEl = document.getElementById('vsAudioMeta');
@@ -6820,7 +6893,8 @@ async function submitSynthesize() {
     if (playResultBtn) playResultBtn.style.display = 'inline-flex';
     if (resultAudio) {
       resultAudio.src = audioUrl;
-      resultAudio.play().catch(() => {});
+      resultAudio.load();
+      resultAudio.play().catch(e => console.warn('Auto-play note:', e));
     }
     if (downloadBtn) {
       downloadBtn.href = audioUrl;
@@ -6844,8 +6918,38 @@ let vsResultAudioContext = null;
 let vsLastResultBlob = null;
 
 async function toggleVsResultPlay() {
-  if (!vsLastResultBlob) return;
+  const resultAudio = document.getElementById('vsResultAudio');
   const btn = document.getElementById('vsPlayResultBtn');
+
+  // Si HTML5 Audio element tiene fuente, usar reproducción directa e instantánea
+  if (resultAudio && resultAudio.src) {
+    if (!resultAudio.paused && !resultAudio.ended) {
+      resultAudio.pause();
+      if (btn) btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg> <span>Escuchar Audio Generado</span>`;
+      return;
+    }
+
+    activateMediaAudioSession();
+    resultAudio.currentTime = 0;
+    resultAudio.volume = 1.0;
+
+    try {
+      await resultAudio.play();
+      if (btn) btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg> <span>Detener Reproducción</span>`;
+      resultAudio.onended = () => {
+        if (btn) btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg> <span>Escuchar Audio Generado</span>`;
+      };
+      resultAudio.onpause = () => {
+        if (btn) btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg> <span>Escuchar Audio Generado</span>`;
+      };
+      return;
+    } catch (playErr) {
+      console.warn('HTML5 direct play error, trying Web Audio fallback:', playErr);
+    }
+  }
+
+  // Fallback con Web Audio Context
+  if (!vsLastResultBlob) return;
   if (vsResultAudioSource) {
     try { vsResultAudioSource.stop(); } catch(e) {}
     vsResultAudioSource = null;
