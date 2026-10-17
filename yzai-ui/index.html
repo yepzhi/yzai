@@ -5189,6 +5189,53 @@ function getSharedPiperAudio() {
   return _sharedPiperAudio;
 }
 
+// Proper 0.3s silent PCM WAV (the old 1-sample data URI is rejected by iOS Safari, so the unlock never worked).
+let _silentWavUrl = null;
+function makeSilentWavUrl() {
+  if (_silentWavUrl) return _silentWavUrl;
+  const rate = 8000, n = Math.floor(rate * 0.3);
+  const buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+  const w = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  w(36, 'data'); v.setUint32(40, n * 2, true);
+  _silentWavUrl = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+  return _silentWavUrl;
+}
+
+// When the browser blocks playback that starts after an async fetch (common on mobile), offer a one-tap button.
+function offerTapToPlay(audio, label) {
+  let pill = document.getElementById('ttsTapPill');
+  if (!pill) {
+    pill = document.createElement('button');
+    pill.id = 'ttsTapPill';
+    pill.style.cssText = 'position:fixed;left:50%;bottom:110px;transform:translateX(-50%);z-index:99999;padding:13px 22px;border-radius:999px;border:0;background:#10b981;color:#fff;font-weight:700;font-size:15px;box-shadow:0 8px 24px rgba(16,185,129,.45);';
+    document.body.appendChild(pill);
+  }
+  pill.textContent = label;
+  pill.style.display = 'block';
+  pill.onclick = () => { pill.style.display = 'none'; audio.play().catch(() => {}); };
+  audio.addEventListener('ended', () => { pill.style.display = 'none'; }, { once: true });
+}
+
+function ttsNotice(msg) {
+  try {
+    const sub = document.getElementById('voiceLiveSubtitle');
+    if (sub && isVoiceModeActive) sub.textContent = msg;
+    console.warn('[TTS]', msg);
+    let t = document.getElementById('ttsNoticeToast');
+    if (!t) {
+      t = document.createElement('div');
+      t.id = 'ttsNoticeToast';
+      t.style.cssText = 'position:fixed;left:50%;bottom:90px;transform:translateX(-50%);z-index:100000;background:#222;color:#fff;padding:10px 16px;border-radius:12px;font-size:14px;max-width:90vw;text-align:center;box-shadow:0 4px 16px rgba(0,0,0,.4)';
+      document.body.appendChild(t);
+    }
+    t.textContent = msg; t.style.display = 'block';
+    clearTimeout(t._h); t._h = setTimeout(() => { t.style.display = 'none'; }, 4000);
+  } catch (e) { console.warn('[TTS]', msg); }
+}
+
 function unlockAudioAndVoices() {
   // 1. Desbloquear Web Speech API
   if (synthesis) {
@@ -5204,18 +5251,20 @@ function unlockAudioAndVoices() {
     actx.resume().catch(() => {});
   }
 
-  // 3. Desbloquear HTML5 Audio para iOS Safari (reproduce silencio de 1 muestra en gesto de usuario)
+  // 3. Desbloquear HTML5 Audio para iOS/Android (silencio real en gesto de usuario).
+  // La bandera solo se activa si play() tiene exito; si falla, se reintenta en el siguiente gesto.
   if (!isAudioUnlocked) {
-    isAudioUnlocked = true;
     try {
       const a = getSharedPiperAudio();
-      a.src = SILENT_WAV_BASE64;
-      a.volume = 0.01;
-      const p = a.play();
-      if (p && p.then) {
-        p.then(() => {
-          a.pause();
-        }).catch(() => {});
+      if (!a.src || a.paused) {
+        a.src = makeSilentWavUrl();
+        a.volume = 0.01;
+        const p = a.play();
+        if (p && p.then) {
+          p.then(() => { isAudioUnlocked = true; if (a.src === _silentWavUrl) a.pause(); }).catch(() => {});
+        } else {
+          isAudioUnlocked = true;
+        }
       }
     } catch(e) {}
 
@@ -5384,6 +5433,12 @@ const VoiceQueue = {
     }
   },
 
+  // One rule for both prefetch and playback so a cached clip always has the right voice (EN fable / ES stembot).
+  voiceFor(chunk) {
+    const en = (this.currentLang === 'en') || (detectTextLanguage(chunk) === 'en');
+    return en ? 'fable' : 'stembot';
+  },
+
   prefetchNext() {
     const useNeural = localStorage.getItem('yzai_use_neural_voice') !== 'false';
     if (!useNeural || !this.queue.length) return;
@@ -5394,7 +5449,7 @@ const VoiceQueue = {
       ? window.PIPER_TTS_ENDPOINT
       : apiUrl('/v1/audio/speech');
 
-    const voice = (this.currentLang === 'en') ? 'fable' : 'stembot';
+    const voice = this.voiceFor(nextChunk);
     const controller = new AbortController();
     fetch(endpoint, {
       method: 'POST',
@@ -5455,7 +5510,7 @@ const VoiceQueue = {
     }
 
     const isEn = (this.currentLang === 'en') || (detectTextLanguage(chunk) === 'en');
-    const piperVoice = isEn ? 'fable' : 'stembot'; // Piper HQ Lessac High para EN, Claude High para ES
+    const piperVoice = this.voiceFor(chunk); // Piper HQ: fable = English, stembot = Espanol
 
     let done = false;
     const finishChunk = () => {
@@ -5547,8 +5602,13 @@ const VoiceQueue = {
         fallbackSpeech();
       };
       audio.play().catch((err) => {
-        console.warn('[Audio play blocked, falling back]', err);
-        fallbackSpeech();
+        console.warn('[Audio play blocked]', err);
+        if (err && err.name === 'NotAllowedError') {
+          // Mobile blocked playback started after the network fetch: keep the Piper clip and ask for one tap.
+          offerTapToPlay(audio, isEn ? 'Tap to listen' : 'Toca para escuchar');
+        } else {
+          fallbackSpeech();
+        }
       });
     };
 
@@ -5589,6 +5649,9 @@ const VoiceQueue = {
       }).catch(err => {
         clearTimeout(timeout);
         console.warn('[Piper Neural fetch failed, falling back to Web Speech]', err);
+        if (typeof pcOnline !== 'undefined' && !pcOnline) {
+          ttsNotice(isEn ? 'Mini PC voice is offline right now.' : 'La voz del Mini PC no esta disponible ahora.');
+        }
         fallbackSpeech();
       });
       return;
@@ -5723,16 +5786,15 @@ function forceSpeakerAndSpeak(customText) {
   // to route to the loudspeaker instead of the earpiece.
   activateMediaAudioSession();
 
-  // STEP 3: Wake speech synthesis (required after mic stop on some browsers)
-  if (!synthesis) {
-    alert('Tu navegador no soporta síntesis de voz (TTS). Te sugerimos Google Chrome o Safari.');
-    return;
+  // STEP 3: Wake speech synthesis if present. Piper (Mini PC) does not need it, so never bail out here.
+  if (synthesis) {
+    try {
+      synthesis.cancel();
+      if (synthesis.paused) synthesis.resume();
+      loadVoices();
+    } catch(e) {}
   }
-  try {
-    synthesis.cancel();
-    if (synthesis.paused) synthesis.resume();
-    loadVoices();
-  } catch(e) {}
+  unlockAudioAndVoices();
 
   // STEP 4: Determine what text to speak
   let textToSpeak = customText;
