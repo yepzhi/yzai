@@ -1825,6 +1825,22 @@ think::before {
   box-shadow: 0 0 10px rgba(239, 68, 68, 0.9) !important;
 }
 
+/* Mini PC availability chip (inside model pill) and offline banner */
+.pc-state-chip {
+  font-size: 10.5px; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase;
+  padding: 3px 8px; border-radius: 999px; white-space: nowrap;
+  color: #047857; background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.35);
+}
+.pc-state-chip.offline { color: #b91c1c; background: rgba(239, 68, 68, 0.1); border-color: rgba(239, 68, 68, 0.35); }
+.pc-offline-banner {
+  display: none; position: fixed; top: 66px; left: 50%; transform: translateX(-50%); z-index: 60;
+  max-width: min(92vw, 640px); align-items: center; gap: 10px;
+  padding: 10px 16px; border-radius: 14px; font-size: 13px; line-height: 1.4;
+  background: rgba(254, 242, 242, 0.97); border: 1px solid #fecaca; color: #991b1b;
+  box-shadow: 0 8px 24px rgba(153, 27, 27, 0.12);
+}
+.pc-offline-banner strong { color: #7f1d1d; }
+
 /* stemOS Action & Menu Buttons */
 .menu-btn, .action-btn {
   height: 38px !important;
@@ -2572,6 +2588,7 @@ think::before {
           <span>@yepzhi AI · 35B MoE</span>
         </div>
       </div>
+      <span class="pc-state-chip" id="pcStateChip" title="Mini PC availability">Checking…</span>
     </div>
 
     <!-- Right Actions -->
@@ -2588,6 +2605,10 @@ think::before {
         <span class="settings-green-dot"></span>
       </button>
     </div>
+  </div>
+
+  <div class="pc-offline-banner" id="pcOfflineBanner" role="status" aria-live="polite">
+    <span><strong>Mini PC is offline.</strong> The app stays available and reconnects automatically, so chats resume when it is back on. <span id="pcLastSeen"></span></span>
   </div>
 
   <!-- MESSAGES -->
@@ -3742,77 +3763,91 @@ const removeAttachedImage = removeImage;
 
 // ── INIT ───────────────────────────────────────────────────
 // Fast Endpoint Discovery with Same-Origin Priority & LocalStorage Cache
+// Backend hosts, in preference order. The UI itself is served by Cloudflare Pages, so it loads
+// even when the Mini PC is off. 'core-yzai' is the tunnel hostname for the Mini PC nginx/Ollama;
+// 'yzai' is kept as a fallback for the pre-cutover setup where the tunnel served the page too.
+const API_HOSTS = ['https://core-yzai.yepzhi.com', 'https://yzai.yepzhi.com'];
+let lastRediscoverAt = 0;
+
 async function discoverEndpoint() {
   const host = window.location.hostname;
-
-  // 1. If accessed directly on the Mini PC Nginx production domain
-  if (host === 'yzai.yepzhi.com') {
-    OLLAMA_URL = window.location.origin;
-    localStorage.setItem('yzai_ollama_url', OLLAMA_URL);
-    return;
-  }
-
-  // 2. If hosted on Cloudflare Pages (*.pages.dev), route to production tunnel directly
-  if (host.endsWith('pages.dev')) {
-    OLLAMA_URL = 'https://yzai.yepzhi.com';
-    localStorage.setItem('yzai_ollama_url', OLLAMA_URL);
-    return;
-  }
-
   const cached = localStorage.getItem('yzai_ollama_url');
   // Discard cached endpoints that point to pages.dev or blocked api-yzai
   const cleanCached = (cached && !cached.includes('pages.dev') && !cached.includes('api-yzai.yepzhi.com')) ? cached : null;
 
   const candidates = [
+    // Pre-cutover: same-origin nginx on the Mini PC. Rejected automatically if the origin is Pages (not JSON).
+    host === 'yzai.yepzhi.com' ? window.location.origin : null,
     cleanCached,
-    'https://yzai.yepzhi.com',
-    `http://${host}:11434`,
-    'http://127.0.0.1:11434'
+    ...API_HOSTS,
+    // Direct LAN/localhost only makes sense from a non-https page.
+    window.location.protocol === 'https:' ? null : `http://${host}:11434`,
+    window.location.protocol === 'https:' ? null : 'http://127.0.0.1:11434'
   ].filter((u, idx, self) => u && self.indexOf(u) === idx);
 
   async function probe(url) {
     const c = new AbortController();
-    const t = setTimeout(() => c.abort(), 2000);
-    const testUrl = url ? `${url}/api/tags?clave=secreta123` : `/api/tags?clave=secreta123`;
+    const t = setTimeout(() => c.abort(), 2500);
     try {
-      const r = await fetch(testUrl, { signal: c.signal });
-      clearTimeout(t);
+      const r = await fetch(`${url}/api/tags?clave=secreta123`, { signal: c.signal });
       if (!r.ok) throw new Error('not ok');
       const ct = r.headers.get('content-type') || '';
       if (!ct.includes('application/json')) throw new Error('not json');
       const data = await r.json();
-      if (Array.isArray(data.models) && data.models.length > 0) {
-        return url;
-      }
+      if (Array.isArray(data.models) && data.models.length > 0) return url;
       throw new Error('no models');
-    } catch (e) {
+    } finally {
       clearTimeout(t);
-      throw e;
     }
   }
 
-  // 1. Try clean cached endpoint first
-  if (cleanCached) {
-    try {
-      const valid = await probe(cleanCached);
-      OLLAMA_URL = valid;
-      return;
-    } catch(e) {}
+  // Probe all candidates in parallel; first healthy one wins (fast even when some hosts are down).
+  try {
+    const winner = await Promise.any(candidates.map(probe));
+    OLLAMA_URL = winner;
+    localStorage.setItem('yzai_ollama_url', winner);
+    return true;
+  } catch (err) {
+    // Mini PC unreachable. Keep a sane default so later polls can recover without a page reload.
+    OLLAMA_URL = API_HOSTS[0];
+    return false;
   }
-
-  // 2. Probe remaining candidates sequentially
-  for (const u of candidates) {
-    try {
-      const winner = await probe(u);
-      OLLAMA_URL = winner;
-      localStorage.setItem('yzai_ollama_url', winner);
-      return;
-    } catch(err) {}
-  }
-
-  // Fallback default: Always the primary tunnel endpoint
-  OLLAMA_URL = 'https://yzai.yepzhi.com';
 }
+
+// Mini PC availability: chip in the top pill, banner, fast auto-reconnect while offline.
+let pcOnline = true;
+let offlineRetryTimer = null;
+
+function updatePcState(ok) {
+  const changed = ok !== pcOnline;
+  pcOnline = ok;
+  const chip = document.getElementById('pcStateChip');
+  const banner = document.getElementById('pcOfflineBanner');
+  if (chip) {
+    chip.textContent = ok ? 'Mini PC online' : 'Mini PC offline';
+    chip.classList.toggle('offline', !ok);
+  }
+  if (banner) {
+    banner.style.display = ok ? 'none' : 'flex';
+    const seen = document.getElementById('pcLastSeen');
+    if (seen && !ok) {
+      const mins = Math.floor((Date.now() - lastOnlineTimestamp) / 60000);
+      seen.textContent = mins >= 1 ? `Last seen ${mins} min ago.` : 'Checking every 15s.';
+    }
+  }
+  if (!ok && !offlineRetryTimer) {
+    offlineRetryTimer = setInterval(async () => {
+      if (isStreaming) return;
+      if (await discoverEndpoint()) { lastTagsCache = null; loadModels(); }
+    }, 15000);
+  } else if (ok && offlineRetryTimer) {
+    clearInterval(offlineRetryTimer);
+    offlineRetryTimer = null;
+  }
+  return changed;
+}
+
+function apiUrl(path) { return `${OLLAMA_URL}${path}`; }
 
 let lastTagsCache = null;
 let lastTagsTime = 0;
@@ -3836,6 +3871,7 @@ async function checkServicesHealth(forceCheck = false) {
   const drawerDot = document.getElementById('statusDot');
   const drawerText = document.getElementById('statusText');
 
+  updatePcState(ollamaOk);
   if (ollamaOk) {
     if (topDot) { topDot.style.background = '#10b981'; topDot.title = 'Server Live · Qwen 3.6 35B MoE Ready'; }
     if (activeSub) activeSub.innerHTML = '<span style="color:#0284c7;font-weight:600;">Server Live · Qwen 3.6 MoE (A3B): Ready · 16 Slots Concurrent</span>';
@@ -3937,6 +3973,7 @@ function setStatus(ok, text) {
   
   const txt = document.getElementById('statusText');
   if (txt) txt.textContent = text;
+  updatePcState(ok);
 }
 
 function updateModelHeader() {
@@ -4556,6 +4593,11 @@ async function sendMessage() {
     return;
   }
   if (isStreaming) return;
+  if (!pcOnline) {
+    const banner = document.getElementById('pcOfflineBanner');
+    if (banner) { banner.style.display = 'flex'; banner.animate([{ transform: 'translateX(-50%) scale(1.03)' }, { transform: 'translateX(-50%) scale(1)' }], { duration: 250 }); }
+    return; // keep the typed text so nothing is lost while the Mini PC is off
+  }
   if (!selectedModel) selectedModel = 'qwen36-yzai:latest';
   if (!checkRateLimit()) return;
 
@@ -5350,7 +5392,7 @@ const VoiceQueue = {
 
     const endpoint = (typeof window !== 'undefined' && window.PIPER_TTS_ENDPOINT)
       ? window.PIPER_TTS_ENDPOINT
-      : (location.hostname.includes('yzai.yepzhi.com') ? '/v1/audio/speech' : 'https://yzai.yepzhi.com/v1/audio/speech');
+      : apiUrl('/v1/audio/speech');
 
     const voice = (this.currentLang === 'en') ? 'fable' : 'stembot';
     const controller = new AbortController();
@@ -5521,7 +5563,7 @@ const VoiceQueue = {
 
       const endpoint = (typeof window !== 'undefined' && window.PIPER_TTS_ENDPOINT)
         ? window.PIPER_TTS_ENDPOINT
-        : (location.hostname.includes('yzai.yepzhi.com') ? '/v1/audio/speech' : 'https://yzai.yepzhi.com/v1/audio/speech');
+        : apiUrl('/v1/audio/speech');
 
       const abortCtrl = new AbortController();
       this.activeAbortCtrl = abortCtrl;
@@ -6419,7 +6461,7 @@ function switchVsTab(tabNum) {
 
 async function checkVsGpuHealth() {
   try {
-    const res = await fetch('/api/voice/health');
+    const res = await fetch(apiUrl('/api/voice/health'));
     if (res.ok) {
       const data = await res.json();
       console.log('[Voice Studio] GPU Engine Status:', data);
@@ -6693,7 +6735,7 @@ async function submitCloneVoice() {
       else if (t.includes('mp3') || t.includes('mpeg')) format = 'mp3';
     }
 
-    const res = await fetch('/api/voice/clone', {
+    const res = await fetch(apiUrl('/api/voice/clone'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -6732,7 +6774,7 @@ async function loadVoiceProfiles() {
   try {
     let data = { cloned: [] };
     try {
-      const res = await fetch('/api/voice/profiles');
+      const res = await fetch(apiUrl('/api/voice/profiles'));
       if (res.ok) data = await res.json();
     } catch(e) {}
 
@@ -6796,7 +6838,7 @@ async function loadVoiceProfiles() {
 function playVsSample(id) {
   activateMediaAudioSession();
   const audio = getSharedPiperAudio();
-  audio.src = `/api/voice/file/${id}.wav`;
+  audio.src = apiUrl(`/api/voice/file/${id}.wav`);
   audio.volume = 1.0;
   audio.currentTime = 0;
   audio.play().catch(e => console.warn('Playback error:', e));
@@ -6811,7 +6853,7 @@ function selectVoiceForSynth(id) {
 async function deleteVoiceProfile(id) {
   if (!confirm('¿Seguro que deseas eliminar este perfil de voz clonado?')) return;
   try {
-    const res = await fetch(`/api/voice/profiles/${id}`, { method: 'DELETE' });
+    const res = await fetch(apiUrl(`/api/voice/profiles/${id}`), { method: 'DELETE' });
     if (res.ok) {
       loadVoiceProfiles();
     }
@@ -6859,7 +6901,7 @@ async function submitSynthesize() {
   }
 
   try {
-    const res = await fetch('/v1/audio/speech', {
+    const res = await fetch(apiUrl('/v1/audio/speech'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
